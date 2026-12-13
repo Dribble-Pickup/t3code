@@ -4,30 +4,410 @@ import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
   CheckpointScopeId,
+  EventId,
+  MessageId,
+  NodeId,
+  type OrchestrationV2CheckpointScope,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
-import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { isCheckpointRestoreIsolated } from "./CheckpointRestoreSafety.ts";
-import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { CheckpointServiceV2 } from "./CheckpointService.ts";
-import { EventSinkV2 } from "./EventSink.ts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { ProjectionStoreV2, type ProjectionCheckpointRollbackContext } from "./ProjectionStore.ts";
+import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
+import * as CheckpointService from "./CheckpointService.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
-import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
-import { RuntimePolicyV2 } from "./RuntimePolicy.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+
+const driver = ProviderDriverKind.make("codex");
+const instanceId = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId, model: "gpt-5.4" } as const;
+
+const makeRollbackAdapter = (
+  onRollback?: () => void,
+): ProviderAdapter.ProviderAdapterV2["Service"] => {
+  const unsupported = (method: string) =>
+    Effect.die(`CheckpointRestoreSafety.test: unexpected ${method}`);
+  return {
+    instanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: (session) =>
+      Effect.map(DateTime.now, (now) => ({
+        instanceId,
+        driver,
+        providerSessionId: session.providerSessionId,
+        providerSession: {
+          id: session.providerSessionId,
+          driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: session.runtimePolicy.cwd ?? "/restore-safety",
+          model: session.modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        events: Stream.never,
+        ensureThread: () => unsupported("ensureThread"),
+        resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+        startTurn: () => unsupported("startTurn"),
+        compactThread: () => unsupported("compactThread"),
+        steerTurn: () => unsupported("steerTurn"),
+        interruptTurn: () => unsupported("interruptTurn"),
+        respondToRuntimeRequest: () => unsupported("respondToRuntimeRequest"),
+        applyModelSelection: () => Effect.void,
+        applyThreadTitle: () => Effect.void,
+        stopSubagent: () => unsupported("stopSubagent"),
+        unloadThread: () => Effect.void,
+        readThreadSnapshot: () => unsupported("readThreadSnapshot"),
+        rollbackThread: ({ providerThread }) =>
+          Effect.sync(() => {
+            onRollback?.();
+            return { providerThread, messages: [], runtimeRequests: [] };
+          }),
+        forkThread: () => unsupported("forkThread"),
+        close: Effect.void,
+      })),
+  };
+};
+
+const makeRollbackTestLayer = (input: {
+  readonly worktreesDir: string;
+  readonly fallbackCwd: string;
+  readonly onRollback?: () => void;
+}) => {
+  const layerNode = NodeServices.layer;
+  const layerDb = SqlitePersistence.layerMemory;
+  const layerConfig = Layer.effect(
+    ServerConfig.ServerConfig,
+    Effect.map(ServerConfig.ServerConfig, (config) => ({
+      ...config,
+      worktreesDir: input.worktreesDir,
+    })),
+  ).pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-restore-safety-" })),
+    Layer.provide(layerNode),
+  );
+  const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerNode));
+  const layerVcsRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(layerVcsProcess));
+  const layerGit = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(layerConfig),
+    Layer.provide(layerNode),
+  );
+  const layerProjections = ProjectionStore.layer.pipe(Layer.provideMerge(layerDb));
+  const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerDb));
+  const layerEventSink = EventSink.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(EventStore.layer.pipe(Layer.provide(layerDb)), layerProjections, layerDb),
+    ),
+  );
+  const layerCheckpointStore = CheckpointStore.layer.pipe(
+    Layer.provide(layerVcsRegistry),
+    Layer.provide(layerNode),
+  );
+  const layerTaskFolderStore = TaskFolderStore.layer.pipe(
+    Layer.provide(layerDb),
+    Layer.provide(layerNode),
+  );
+  const layerCheckpoints = Layer.fresh(CheckpointService.layer).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        layerCheckpointStore,
+        WorkspaceFolders.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(layerProjects, layerNoTaskFolders, layerTaskFolderStore, layerGit),
+          ),
+          Layer.provide(layerNode),
+        ),
+      ),
+    ),
+    Layer.provide(layerNode),
+  );
+  const layerWorkflow = GitWorkflowService.layerGitOnly.pipe(
+    Layer.provide(Layer.mergeAll(layerGit, layerVcsRegistry)),
+    Layer.provide(layerNode),
+  );
+  const layerSessionManager = Layer.effect(
+    ProviderSessionManager.ProviderSessionManagerV2,
+    ProviderSessionManager.ProviderSessionManagerV2,
+  ).pipe(
+    Layer.provide(
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "restore-safety" },
+        ProviderAdapterRegistry.layerFromAdapters([makeRollbackAdapter(input.onRollback)]),
+        { databaseLayer: layerDb, runEffectWorker: false },
+      ),
+    ),
+  );
+  const layerRuntimePolicy = Layer.succeed(
+    RuntimePolicy.RuntimePolicyV2,
+    RuntimePolicy.RuntimePolicyV2.of({
+      resolve: (request) =>
+        Effect.succeed({
+          runtimeMode: request.thread.runtimeMode,
+          interactionMode: request.thread.interactionMode,
+          cwd: request.thread.worktreePath ?? input.fallbackCwd,
+        }),
+    }),
+  );
+  return Layer.mergeAll(
+    layerGit,
+    layerVcsProcess,
+    layerProjections,
+    layerProjects,
+    layerCheckpoints,
+    IdAllocator.layer,
+    Layer.fresh(CheckpointRollbackService.layer).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerCheckpoints,
+          layerEventSink,
+          layerWorkflow,
+          IdAllocator.layer,
+          layerProjections,
+          layerProjects,
+          layerNoTaskFolders,
+          layerConfig,
+          ServerSettings.layerTest(),
+          ThreadCommandExecutor.layer,
+          layerSessionManager,
+          layerRuntimePolicy,
+        ),
+      ),
+      Layer.provide(layerNode),
+    ),
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeCrypto.layer, layerNode)));
+};
+
+const initGitRepo = (cwd: string, files: Record<string, string>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const git = (...args: ReadonlyArray<string>) =>
+      vcsProcess
+        .run({ operation: "test.git", command: "git", cwd, args })
+        .pipe(Effect.asVoid, Effect.orDie);
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    for (const [relativePath, content] of Object.entries(files)) {
+      const target = path.join(cwd, relativePath);
+      yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+      yield* fs.writeFileString(target, content);
+    }
+    yield* git("init", "-b", "main");
+    yield* git("config", "user.email", "restore-safety@test.local");
+    yield* git("config", "user.name", "Restore Safety");
+    yield* git("add", ".");
+    yield* git("commit", "-m", "initial commit");
+    return git;
+  });
+
+const seedRollbackThread = Effect.fnUntraced(function* (input: {
+  readonly prefix: string;
+  readonly projectRoot: string;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  readonly now: DateTime.Utc;
+  readonly nowIso: string;
+}) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+  const threadId = ThreadId.make(`${input.prefix}:thread`);
+  const projectId = ProjectId.make(`${input.prefix}:project`);
+  const providerThreadId = ProviderThreadId.make(`${input.prefix}:provider`);
+  const providerSessionId = ProviderSessionId.make(`${input.prefix}:session`);
+  const checkpointId = CheckpointId.make(`${input.prefix}:checkpoint`);
+  const scopeId = CheckpointScopeId.make(`${input.prefix}:scope`);
+  const rootNodeId = NodeId.make(`${input.prefix}:root-node`);
+  const laterRunId = RunId.make(`${input.prefix}:later-run`);
+  const scope: OrchestrationV2CheckpointScope = {
+    id: scopeId,
+    threadId,
+    runId: laterRunId,
+    nodeId: rootNodeId,
+    parentScopeId: null,
+    providerThreadId,
+    kind: "root_run",
+    ordinalWithinParent: 0,
+    advancesAppRunCount: true,
+    cwd: input.worktreePath,
+    createdAt: input.now,
+  };
+  yield* checkpoints.captureBaseline({ scope, ordinalWithinScope: 0 });
+  const baselineRef = yield* CheckpointService.checkpointRefForScopeOrdinal({
+    scopeId,
+    ordinalWithinScope: 0,
+  });
+  yield* projects.apply({
+    sequence: 1,
+    eventId: EventId.make(`event:${input.prefix}:project`),
+    aggregateKind: "project",
+    aggregateId: projectId,
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    type: "project.created",
+    occurredAt: input.nowIso,
+    payload: {
+      projectId,
+      title: input.prefix,
+      workspaceRoot: input.projectRoot,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: input.nowIso,
+      updatedAt: input.nowIso,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`event:${input.prefix}:thread`),
+    type: "thread.created",
+    threadId,
+    providerInstanceId: instanceId,
+    occurredAt: input.now,
+    payload: {
+      id: threadId,
+      createdBy: "user",
+      creationSource: "web",
+      projectId,
+      title: input.prefix,
+      providerInstanceId: instanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: input.branch,
+      worktreePath: input.worktreePath,
+      activeProviderThreadId: providerThreadId,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      forkedFrom: null,
+      createdAt: input.now,
+      updatedAt: input.now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`event:${input.prefix}:provider-thread`),
+    type: "provider-thread.updated",
+    threadId,
+    driver,
+    providerInstanceId: instanceId,
+    occurredAt: input.now,
+    payload: {
+      id: providerThreadId,
+      driver,
+      providerInstanceId: instanceId,
+      providerSessionId,
+      appThreadId: threadId,
+      ownerNodeId: null,
+      nativeThreadRef: { driver, nativeId: "restore-native-thread", strength: "strong" },
+      nativeConversationHeadRef: null,
+      status: "idle",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: input.now,
+      updatedAt: input.now,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`event:${input.prefix}:scope`),
+    type: "checkpoint-scope.created",
+    threadId,
+    runId: laterRunId,
+    nodeId: rootNodeId,
+    occurredAt: input.now,
+    payload: scope,
+  });
+  yield* projections.apply({
+    id: EventId.make(`event:${input.prefix}:baseline`),
+    type: "checkpoint.captured",
+    threadId,
+    nodeId: rootNodeId,
+    occurredAt: input.now,
+    payload: {
+      id: checkpointId,
+      scopeId,
+      threadId,
+      runId: null,
+      nodeId: rootNodeId,
+      parentCheckpointId: null,
+      ordinalWithinScope: 0,
+      appRunOrdinal: null,
+      ref: baselineRef,
+      status: "ready",
+      files: [],
+      capturedAt: input.now,
+    },
+  });
+  yield* projections.apply({
+    id: EventId.make(`event:${input.prefix}:run`),
+    type: "run.created",
+    threadId,
+    runId: laterRunId,
+    nodeId: rootNodeId,
+    providerInstanceId: instanceId,
+    occurredAt: input.now,
+    payload: {
+      id: laterRunId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId,
+      userMessageId: MessageId.make(`message:${input.prefix}:1`),
+      rootNodeId,
+      activeAttemptId: null,
+      status: "completed",
+      requestedAt: input.now,
+      startedAt: input.now,
+      completedAt: input.now,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+  return { threadId, projectId, providerThreadId, checkpointId, scopeId };
+});
 
 it.effect.each([
   "nested",
@@ -40,162 +420,126 @@ it.effect.each([
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-restore-" });
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-restore-" }),
+    );
     const cwd = path.join(parent, "worktree");
     const nested = path.join(cwd, "nested");
     const sibling = path.join(parent, "worktree2");
-    yield* fs.makeDirectory(nested, { recursive: true });
-    yield* fs.makeDirectory(sibling);
-    const otherFile = path.join(nested, "other-thread.txt");
-    yield* fs.writeFileString(otherFile, "other thread's uncommitted work");
-    const threadId = ThreadId.make("restore-current");
-    const otherId = ThreadId.make("restore-other");
-    const projectId = ProjectId.make("restore-project");
-    const providerThreadId = ProviderThreadId.make("restore-provider");
-    const providerSessionId = ProviderSessionId.make("restore-session");
-    const instanceId = ProviderInstanceId.make("restore-instance");
-    const checkpointId = CheckpointId.make("restore-checkpoint");
-    const scopeId = CheckpointScopeId.make("restore-scope");
-    const calls: string[] = [];
-    const providerThread = {
-      id: providerThreadId,
-      providerSessionId,
-      providerInstanceId: instanceId,
-      nativeThreadRef: { nativeId: "restore-native-thread" },
-    };
-    const otherThread = {
-      id: otherId,
-      projectId,
-      deletedAt: null,
-      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: otherId },
-      worktreePath:
-        owner === "ancestor" || owner === "conversation"
-          ? parent
-          : owner === "nested"
-            ? nested
-            : sibling,
-    };
-    const projection = {
-      thread: {
-        id: threadId,
-        projectId,
+    const rollbackCalls: string[] = [];
+    const layerTest = makeRollbackTestLayer({
+      worktreesDir: path.join(parent, "managed-worktrees"),
+      fallbackCwd: parent,
+      onRollback: () => rollbackCalls.push("provider"),
+    });
+
+    yield* Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      const now = DateTime.makeUnsafe("2026-09-08T12:00:00.000Z");
+      const nowIso = "2026-09-08T12:00:00.000Z";
+
+      yield* initGitRepo(cwd, { "README.md": "start\n" });
+      yield* fs.makeDirectory(sibling, { recursive: true });
+      const seeded = yield* seedRollbackThread({
+        prefix: "restore-current",
+        projectRoot: parent,
         worktreePath: cwd,
-        activeProviderThreadId: providerThreadId,
-        modelSelection: { instanceId, model: "test" },
-        deletedAt: null,
-      },
-      providerThread,
-      providerSession: undefined,
-      providerTurns: [],
-      rootNodes: [],
-      targetAttempt: undefined,
-      rolledBackAttemptIds: [],
-      staleCheckpoints: [],
-      checkpoint: {
-        id: checkpointId,
-        scopeId,
-        status: "ready",
-        runId: null,
-        ordinalWithinScope: 0,
-        appRunOrdinal: null,
-      },
-      scope: { id: scopeId, cwd },
-      runsToRollback: [{ id: "later-run", ordinal: 1, status: "completed", rootNodeId: null }],
-    } as unknown as ProjectionCheckpointRollbackContext;
-    const layerTest = CheckpointRollbackService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir: "/synthetic-worktrees" } as never),
-          ServerSettings.layerTest(),
-          ThreadCommandExecutor.layer,
-          IdAllocator.layer,
-          layerNoTaskFolders,
-          Layer.mock(GitWorkflowService.GitWorkflowService)({}),
-          Layer.mock(ProjectStore.ProjectStoreV2)({
-            get: () => Effect.succeedSome({ workspaceRoot: parent } as never),
-          }),
-          Layer.mock(ProjectionStoreV2)({
-            getThread: () => Effect.succeed(projection.thread),
-            getCheckpointRollbackContext: () => Effect.succeed(projection),
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: [otherThread] as never,
-                archivedThreads: [],
-              }),
-            getCheckpointContext: () =>
-              Effect.succeed({
-                runs: [],
-                checkpoints: [],
-                checkpointScopes: [],
-              }),
-            getThreadProviderContext: () =>
-              Effect.succeed({
-                thread: otherThread as never,
-                providerThreads: [],
-                providerSessions:
-                  owner === "provider" || owner === "shared-provider"
-                    ? ([
-                        {
-                          cwd: owner === "shared-provider" ? cwd : nested,
-                          status: "running",
-                          capabilities: {
-                            sessions: {
-                              supportsMultipleProviderThreadsPerSession:
-                                owner === "shared-provider",
-                            },
-                          },
-                        },
-                      ] as never)
-                    : [],
-              }),
-          }),
-          Layer.mock(CheckpointServiceV2)({
-            discardRepositorySnapshots: () => Effect.void,
-            restore: () =>
-              Effect.gen(function* () {
-                calls.push("files");
-                yield* fs.remove(otherFile).pipe(Effect.orDie);
-              }),
-          }),
-          Layer.mock(EventSinkV2)({ write: () => Effect.succeed([]) }),
-          Layer.mock(ProviderSessionManagerV2)({
-            open: () =>
-              Effect.succeed({
-                rollbackThread: () =>
-                  Effect.sync(() => {
-                    calls.push("provider");
-                    return { providerThread };
-                  }),
-              } as never),
-          }),
-          Layer.mock(RuntimePolicyV2)({ resolve: () => Effect.succeed({} as never) }),
-        ),
-      ),
-    );
-    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2.pipe(
-      Effect.provide(layerTest),
-    );
-    const restoreFiles = owner !== "conversation";
-    const rejected = !["sibling", "shared-provider", "conversation"].includes(owner);
-    if (rejected) {
-      const error = yield* service
-        .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles })
-        .pipe(Effect.flip);
-      assert.equal(error.reason, "shared-workspace");
-      assert.deepEqual(calls, []);
-      assert.equal(yield* fs.readFileString(otherFile), "other thread's uncommitted work");
-    } else {
-      yield* service.execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles });
-      assert.deepEqual(calls, restoreFiles ? ["provider", "files"] : ["provider"]);
-      assert.equal(yield* fs.exists(otherFile), !restoreFiles);
-    }
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerSecureRandom)),
-  ),
+        branch: null,
+        now,
+        nowIso,
+      });
+
+      yield* fs.makeDirectory(nested, { recursive: true });
+      const otherFile = path.join(nested, "other-thread.txt");
+      yield* fs.writeFileString(otherFile, "other thread's uncommitted work");
+      const otherId = ThreadId.make("restore-other");
+
+      yield* projections.apply({
+        id: EventId.make("event:restore:other-thread"),
+        type: "thread.created",
+        threadId: otherId,
+        providerInstanceId: instanceId,
+        occurredAt: now,
+        payload: {
+          id: otherId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: seeded.projectId,
+          title: "Restore other",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath:
+            owner === "ancestor" || owner === "conversation"
+              ? parent
+              : owner === "nested"
+                ? nested
+                : sibling,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: otherId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      if (owner === "provider" || owner === "shared-provider") {
+        yield* projections.apply({
+          id: EventId.make("event:restore:other-session"),
+          type: "provider-session.attached",
+          threadId: otherId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: ProviderSessionId.make("restore-other-session"),
+            driver,
+            providerInstanceId: instanceId,
+            status: "running",
+            cwd: owner === "shared-provider" ? cwd : nested,
+            model: modelSelection.model,
+            capabilities: {
+              ...CodexProviderCapabilitiesV2,
+              sessions: {
+                ...CodexProviderCapabilitiesV2.sessions,
+                supportsMultipleProviderThreadsPerSession: owner === "shared-provider",
+              },
+            },
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+        });
+      }
+
+      const restoreFiles = owner !== "conversation";
+      const rejected = !["sibling", "shared-provider", "conversation"].includes(owner);
+      const execute = service.execute({
+        threadId: seeded.threadId,
+        providerThreadId: seeded.providerThreadId,
+        checkpointId: seeded.checkpointId,
+        scopeId: seeded.scopeId,
+        restoreFiles,
+      });
+      if (rejected) {
+        const error = yield* execute.pipe(Effect.flip);
+        assert.equal(error.reason, "shared-workspace");
+        assert.deepEqual(rollbackCalls, []);
+        assert.equal(yield* fs.readFileString(otherFile), "other thread's uncommitted work");
+      } else {
+        yield* execute;
+        assert.deepEqual(rollbackCalls, ["provider"]);
+        assert.equal(yield* fs.exists(otherFile), !restoreFiles);
+      }
+    }).pipe(Effect.provide(layerTest));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("lets rollback recreate a worktree storage cleanup removed", () =>
@@ -497,126 +841,47 @@ it.effect(
       const parent = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-restore-leftover-" }),
       );
+      const repoDir = path.join(parent, "repo");
       const worktreesDir = path.join(parent, "worktrees");
       const worktreePath = path.join(worktreesDir, "repo", "feature");
-      yield* fs.makeDirectory(worktreePath, { recursive: true });
-      // The removal that stopped partway took `.git`; the ignored file is still there.
-      yield* fs.writeFileString(path.join(worktreePath, ".env.local"), "SECRET=1\n");
-      const threadId = ThreadId.make("restore-leftover");
-      const projectId = ProjectId.make("restore-project");
-      const providerThreadId = ProviderThreadId.make("restore-provider");
-      const instanceId = ProviderInstanceId.make("restore-instance");
-      const checkpointId = CheckpointId.make("restore-checkpoint");
-      const scopeId = CheckpointScopeId.make("restore-scope");
-      const providerThread = {
-        id: providerThreadId,
-        providerSessionId: ProviderSessionId.make("restore-session"),
-        providerInstanceId: instanceId,
-        nativeThreadRef: { nativeId: "restore-native-thread" },
-      };
-      const projection = {
-        thread: {
-          id: threadId,
-          projectId,
+      const layerTest = makeRollbackTestLayer({ worktreesDir, fallbackCwd: repoDir });
+
+      yield* Effect.gen(function* () {
+        const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+        const now = DateTime.makeUnsafe("2026-09-08T12:00:00.000Z");
+        const nowIso = "2026-09-08T12:00:00.000Z";
+
+        const git = yield* initGitRepo(repoDir, {
+          ".gitignore": ".env.local\n",
+          "README.md": "start\n",
+        });
+        yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+        yield* git("worktree", "add", "-b", "feature", worktreePath);
+
+        const seeded = yield* seedRollbackThread({
+          prefix: "restore-leftover",
+          projectRoot: repoDir,
           worktreePath,
           branch: "feature",
-          activeProviderThreadId: providerThreadId,
-          modelSelection: { instanceId, model: "test" },
-          deletedAt: null,
-        },
-        providerThread,
-        providerSession: undefined,
-        providerTurns: [],
-        rootNodes: [],
-        targetAttempt: undefined,
-        rolledBackAttemptIds: [],
-        staleCheckpoints: [],
-        checkpoint: {
-          id: checkpointId,
-          scopeId,
-          status: "ready",
-          runId: null,
-          ordinalWithinScope: 0,
-          appRunOrdinal: null,
-        },
-        scope: { id: scopeId, cwd: worktreePath },
-        runsToRollback: [{ id: "later-run", ordinal: 1, status: "completed", rootNodeId: null }],
-      } as unknown as ProjectionCheckpointRollbackContext;
-      const layerTest = CheckpointRollbackService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            NodeServices.layer,
-            Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as never),
-            ServerSettings.layerTest(),
-            ThreadCommandExecutor.layer,
-            IdAllocator.layer,
-            layerNoTaskFolders,
-            Layer.mock(GitWorkflowService.GitWorkflowService)({
-              pruneWorktrees: () => Effect.void,
-              createWorktree: (input: { path: string }) =>
-                fs
-                  .makeDirectory(input.path, { recursive: true })
-                  .pipe(
-                    Effect.andThen(
-                      fs.writeFileString(path.join(input.path, ".git"), "gitdir: x\n"),
-                    ),
-                    Effect.orDie,
-                    Effect.as({} as never),
-                  ),
-            } as never),
-            Layer.mock(ProjectStore.ProjectStoreV2)({
-              get: () => Effect.succeedSome({ workspaceRoot: parent } as never),
-            }),
-            Layer.mock(ProjectionStoreV2)({
-              getThread: () => Effect.succeed(projection.thread),
-              getCheckpointRollbackContext: () => Effect.succeed(projection),
-              getShellSnapshot: () =>
-                Effect.succeed({
-                  schemaVersion: 1,
-                  snapshotSequence: 0,
-                  threads: [],
-                  archivedThreads: [],
-                }),
-              getCheckpointContext: () =>
-                Effect.succeed({ runs: [], checkpoints: [], checkpointScopes: [] }),
-              getThreadProviderContext: () =>
-                Effect.succeed({
-                  thread: projection.thread as never,
-                  providerThreads: [],
-                  providerSessions: [],
-                }),
-            }),
-            Layer.mock(CheckpointServiceV2)({
-              discardRepositorySnapshots: () => Effect.void,
-              // A real restore leaves ignored files alone.
-              restore: () => Effect.void,
-            }),
-            Layer.mock(EventSinkV2)({ write: () => Effect.succeed([]) }),
-            Layer.mock(ProviderSessionManagerV2)({
-              checkCompatible: () => Effect.void,
-              open: () =>
-                Effect.succeed({
-                  rollbackThread: () => Effect.succeed({ providerThread }),
-                } as never),
-            }),
-            Layer.mock(RuntimePolicyV2)({ resolve: () => Effect.succeed({} as never) }),
-          ),
-        ),
-      );
-      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2.pipe(
-        Effect.provide(layerTest),
-      );
-      yield* service.execute({
-        threadId,
-        providerThreadId,
-        checkpointId,
-        scopeId,
-        restoreFiles: true,
-      });
-      assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
-      assert.equal(yield* fs.readFileString(path.join(worktreePath, ".env.local")), "SECRET=1\n");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerSecureRandom)),
-    ),
+          now,
+          nowIso,
+        });
+
+        // The removal that stopped partway took `.git`; the ignored file is still there.
+        yield* fs.writeFileString(path.join(worktreePath, "README.md"), "dirty\n");
+        yield* fs.remove(path.join(worktreePath, ".git"), { recursive: true, force: true });
+        yield* fs.writeFileString(path.join(worktreePath, ".env.local"), "SECRET=1\n");
+
+        yield* service.execute({
+          threadId: seeded.threadId,
+          providerThreadId: seeded.providerThreadId,
+          checkpointId: seeded.checkpointId,
+          scopeId: seeded.scopeId,
+          restoreFiles: true,
+        });
+        assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, ".env.local")), "SECRET=1\n");
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "README.md")), "start\n");
+      }).pipe(Effect.provide(layerTest));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
