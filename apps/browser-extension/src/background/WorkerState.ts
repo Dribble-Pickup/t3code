@@ -58,6 +58,11 @@ export const AgentTab = Schema.Struct({
   usedAtMs: Schema.Number,
   /** Known to the badge drawn in this tab, so only it can ask to take the tab back. */
   hudNonce: Schema.String,
+  /**
+   * The agent asked the user to act in the tab, and does nothing there meanwhile. `returned`
+   * once the user handed it back, until the agent hears of it.
+   */
+  handoff: Schema.optionalKey(Schema.Struct({ reason: Schema.String, returned: Schema.Boolean })),
   /** Why the tab was stopped for good. Its thread closes it and opens another. */
   stopped: Schema.optionalKey(Schema.String),
 });
@@ -125,7 +130,7 @@ export const toPopupSnapshot = (
 export const tabSummaries = (state: State, environmentId: EnvironmentId) =>
   state.tabs
     .filter((tab) => tab.environmentId === environmentId)
-    .map(({ tabId, threadId, handedOver, url, title, active }) => ({
+    .map(({ tabId, threadId, handedOver, url, title, active, handoff }) => ({
       tabId,
       threadId,
       handedOver,
@@ -133,7 +138,14 @@ export const tabSummaries = (state: State, environmentId: EnvironmentId) =>
       title,
       active,
       visible: active,
+      ...(handoff === undefined || handoff.returned
+        ? {}
+        : { controller: "you" as const, handoffReason: handoff.reason }),
     }));
+
+/** Whether the agent is waiting for the user to act in the tab. */
+export const withUser = (tab: Pick<AgentTab, "handoff">) =>
+  tab.handoff !== undefined && !tab.handoff.returned;
 
 export const approvalSummaries = (state: State, environmentId: EnvironmentId) =>
   state.approvals

@@ -262,6 +262,9 @@ const tabView = (h: Html.H<PopupMessage>, tab: PopupEnvironment["tabs"][number])
         .children(
           h.span.class("tab-title").children(name),
           tab.url === null || tab.url === name ? null : h.span.class("tab-url").children(tab.url),
+          tab.controller === "you"
+            ? h.span.class("tab-url").children(`Waiting for you: ${tab.handoffReason ?? ""}`)
+            : null,
           tab.handedOver
             ? h.span
                 .class("tab-url")
