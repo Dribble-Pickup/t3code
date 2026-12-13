@@ -37,6 +37,7 @@ export const PopupMessage = UiSchema.TaggedEnum({
   PressedDecision: { approvalId: TrimmedNonEmptyString, decision: ExternalBrowserOriginDecision },
   PressedFocusTab: { tabId: PreviewTabId },
   PressedCloseTab: { tabId: PreviewTabId },
+  PressedTakeBackTab: { tabId: PreviewTabId },
   SucceededPair: {},
   FailedRequest: { message: Schema.String },
 });
@@ -196,6 +197,18 @@ export class CloseAgentTab extends Command.Service<CloseAgentTab>()("t3/Popup/Cl
   );
 }
 
+export class TakeBackAgentTab extends Command.Service<TakeBackAgentTab>()(
+  "t3/Popup/TakeBackAgentTab",
+  { args: { tabId: PreviewTabId }, success: Reply },
+) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      Effect.service(PopupClient),
+      (worker) => (args) => quietly(worker.TakeBackAgentTab(args)),
+    ),
+  );
+}
+
 const CONNECTION_LABEL = {
   connecting: "Connecting…",
   connected: "Connected",
@@ -241,6 +254,9 @@ const tabView = (h: Html.H<PopupMessage>, tab: PopupEnvironment["tabs"][number])
         Button(h, { onPress: Msg.PressedFocusTab({ tabId: tab.tabId }) })
           .attr("aria-label", `Show ${name}`)
           .children("Show"),
+        Button(h, { onPress: Msg.PressedTakeBackTab({ tabId: tab.tabId }) })
+          .attr("aria-label", `Take back ${name}`)
+          .children("Take back"),
         Button(h, { onPress: Msg.PressedCloseTab({ tabId: tab.tabId }) })
           .attr("aria-label", `Close ${name}`)
           .children("Close"),
@@ -337,6 +353,7 @@ export const Popup = Html.component({
       PressedDecision: ($, args) => $.run(DecideOrigin.make(args)),
       PressedFocusTab: ($, args) => $.run(FocusAgentTab.make(args)),
       PressedCloseTab: ($, args) => $.run(CloseAgentTab.make(args)),
+      PressedTakeBackTab: ($, args) => $.run(TakeBackAgentTab.make(args)),
       SucceededPair: ($) => $.evolve({ link: "", error: null }),
       FailedRequest: ($, { message }) => $.evolve({ error: message }),
     },
@@ -396,4 +413,5 @@ export const Popup = Html.component({
     Component.provide(DecideOrigin.layer),
     Component.provide(FocusAgentTab.layer),
     Component.provide(CloseAgentTab.layer),
+    Component.provide(TakeBackAgentTab.layer),
   );
