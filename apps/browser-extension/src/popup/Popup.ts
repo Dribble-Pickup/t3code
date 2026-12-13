@@ -38,6 +38,7 @@ export const PopupMessage = UiSchema.TaggedEnum({
   PressedFocusTab: { tabId: PreviewTabId },
   PressedCloseTab: { tabId: PreviewTabId },
   PressedTakeBackTab: { tabId: PreviewTabId },
+  PressedHandOver: { environmentId: EnvironmentId },
   SucceededPair: {},
   FailedRequest: { message: Schema.String },
 });
@@ -209,6 +210,18 @@ export class TakeBackAgentTab extends Command.Service<TakeBackAgentTab>()(
   );
 }
 
+export class HandOverActiveTab extends Command.Service<HandOverActiveTab>()(
+  "t3/Popup/HandOverActiveTab",
+  { args: { environmentId: EnvironmentId }, success: Reply },
+) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      Effect.service(PopupClient),
+      (worker) => (args) => quietly(worker.HandOverActiveTab(args)),
+    ),
+  );
+}
+
 const CONNECTION_LABEL = {
   connecting: "Connecting…",
   connected: "Connected",
@@ -249,6 +262,15 @@ const tabView = (h: Html.H<PopupMessage>, tab: PopupEnvironment["tabs"][number])
         .children(
           h.span.class("tab-title").children(name),
           tab.url === null || tab.url === name ? null : h.span.class("tab-url").children(tab.url),
+          tab.handedOver
+            ? h.span
+                .class("tab-url")
+                .children(
+                  tab.threadId === null
+                    ? "Your tab · waiting for an agent"
+                    : "Your tab · an agent is using it",
+                )
+            : null,
         ),
       h.div.class("actions").children(
         Button(h, { onPress: Msg.PressedFocusTab({ tabId: tab.tabId }) })
@@ -257,9 +279,12 @@ const tabView = (h: Html.H<PopupMessage>, tab: PopupEnvironment["tabs"][number])
         Button(h, { onPress: Msg.PressedTakeBackTab({ tabId: tab.tabId }) })
           .attr("aria-label", `Take back ${name}`)
           .children("Take back"),
-        Button(h, { onPress: Msg.PressedCloseTab({ tabId: tab.tabId }) })
-          .attr("aria-label", `Close ${name}`)
-          .children("Close"),
+        // A tab the user handed over is theirs to close; the agent's hold on it is taken back.
+        tab.handedOver
+          ? null
+          : Button(h, { onPress: Msg.PressedCloseTab({ tabId: tab.tabId }) })
+              .attr("aria-label", `Close ${name}`)
+              .children("Close"),
       ),
     );
 };
@@ -294,6 +319,11 @@ const environmentView = (h: Html.H<PopupMessage>, environment: PopupEnvironment)
         checked: environment.localNetwork,
         onToggle: (allowed) => Msg.ToggledLocalNetwork({ environmentId, allowed }),
       }).children(LOCAL_NETWORK_SETTING),
+      environment.canHandOver
+        ? Button(h, { onPress: Msg.PressedHandOver({ environmentId }) })
+            .attr("aria-label", `Hand this tab to an agent of ${environment.label}`)
+            .children("Hand this tab to an agent")
+        : null,
       environment.pendingApprovals.length === 0
         ? null
         : h.ul
@@ -354,6 +384,7 @@ export const Popup = Html.component({
       PressedFocusTab: ($, args) => $.run(FocusAgentTab.make(args)),
       PressedCloseTab: ($, args) => $.run(CloseAgentTab.make(args)),
       PressedTakeBackTab: ($, args) => $.run(TakeBackAgentTab.make(args)),
+      PressedHandOver: ($, args) => $.evolve({ error: null }).run(HandOverActiveTab.make(args)),
       SucceededPair: ($) => $.evolve({ link: "", error: null }),
       FailedRequest: ($, { message }) => $.evolve({ error: message }),
     },
@@ -414,4 +445,5 @@ export const Popup = Html.component({
     Component.provide(FocusAgentTab.layer),
     Component.provide(CloseAgentTab.layer),
     Component.provide(TakeBackAgentTab.layer),
+    Component.provide(HandOverActiveTab.layer),
   );

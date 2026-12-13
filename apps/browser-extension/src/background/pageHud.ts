@@ -3,7 +3,8 @@
 
 /** Who drives the tab, and what they are doing. The worker owns it and pushes each change. */
 export interface HudState {
-  readonly owner: "agent";
+  /** `unclaimed`: the user handed the tab over and no agent has taken it yet. */
+  readonly owner: "agent" | "unclaimed";
   readonly environmentLabel: string;
   /** The operation running now, or nothing while the agent is idle. */
   readonly activity?: string;
@@ -98,7 +99,10 @@ export function pageHud(command: HudCommand, takeBackMessage: string): void {
   const mounted = (store.__t3AgentHud ??= mount());
   mounted.nonce = command.nonce;
   mounted.environment.textContent = ` · ${command.state.environmentLabel}`;
-  mounted.activity.textContent = command.state.activity ?? "Idle";
+  mounted.activity.textContent =
+    command.state.owner === "unclaimed"
+      ? "Waiting for an agent"
+      : (command.state.activity ?? "Idle");
   // A page that rewrites its document takes the badge out with the rest.
   if (!mounted.host.isConnected) document.documentElement.appendChild(mounted.host);
 }
