@@ -153,7 +153,7 @@ import Migration0134 from "./Migrations/134_RefreshLinkLabelSearchText.ts";
 import Migration0135 from "./Migrations/135_ScheduledTaskGateScript.ts";
 import Migration0136 from "./Migrations/136_DropUnusedNodeAndTurnItemIndexes.ts";
 import Migration0137 from "./Migrations/137_EffectClaimIndex.ts";
-import Migration0138 from "./Migrations/137_PeerDelegationLaunches.ts";
+import Migration0138 from "./Migrations/138_PeerDelegationLaunches.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
