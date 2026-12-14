@@ -949,24 +949,47 @@ function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
 }
 
 /**
- * Dribble fork: `T3CODE_CODEX_REVIEW_ONLY=true` locks every Codex turn to a read-only sandbox with
- * no approval stops, whatever the thread's mode, so Codex reviews without writing anything.
+ * Dribble fork locks, whatever the thread's mode and with no approval stops: review-only keeps
+ * Codex read-only; patch-only lets it write inside the thread's workspace only. Neither has network.
  */
 export const codexReviewOnly = Config.Boolean("T3CODE_CODEX_REVIEW_ONLY").pipe(
   Config.withDefault(false),
 );
+export const codexPatchOnly = Config.Boolean("T3CODE_CODEX_PATCH_ONLY").pipe(
+  Config.withDefault(false),
+);
 
-const CODEX_REVIEW_ONLY_PERMISSIONS = {
-  approvalPolicy: "never",
-  approvalsReviewer: "user",
-  sandboxPolicy: { type: "readOnly" },
-} as const satisfies ReturnType<typeof codexRuntimeModeTurnDefaults>;
+export type CodexSandboxLock = "review-only" | "patch-only" | "none";
+
+const CODEX_LOCKED_PERMISSIONS = {
+  "review-only": {
+    approvalPolicy: "never",
+    approvalsReviewer: "user",
+    sandboxPolicy: { type: "readOnly", networkAccess: false },
+  },
+  "patch-only": {
+    approvalPolicy: "never",
+    approvalsReviewer: "user",
+    sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [] },
+  },
+} as const satisfies Record<
+  Exclude<CodexSandboxLock, "none">,
+  ReturnType<typeof codexRuntimeModeTurnDefaults>
+>;
+
+/** Review-only wins when both switches are set. */
+const codexSandboxLock = Effect.gen(function* () {
+  if (yield* codexReviewOnly) return "review-only" as const;
+  if (yield* codexPatchOnly) return "patch-only" as const;
+  return "none" as const;
+});
 
 export const codexTurnPermissions = Effect.fnUntraced(function* (
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
-  reviewOnly?: boolean,
+  lock?: CodexSandboxLock,
 ) {
-  if (reviewOnly ?? (yield* codexReviewOnly)) return CODEX_REVIEW_ONLY_PERMISSIONS;
+  const active = lock ?? (yield* codexSandboxLock);
+  if (active !== "none") return CODEX_LOCKED_PERMISSIONS[active];
   const runtimeModeDefaults = codexRuntimeModeTurnDefaults(runtimePolicy.runtimeMode);
   const approvalPolicy =
     runtimePolicy.approvalPolicy === undefined
