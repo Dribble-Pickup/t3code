@@ -27,6 +27,7 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as CodexError from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
@@ -207,6 +208,57 @@ describe("CodexAdapterV2 runtime policy", () => {
           }
         }
       }),
+  );
+
+  it.effect("locks every runtime mode to a read-only sandbox under the review-only switch", () =>
+    Effect.gen(function* () {
+      const modes = ["approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+      for (const runtimeMode of modes) {
+        const locked = yield* CodexAdapterV2.codexTurnPermissions(
+          {
+            runtimeMode,
+            interactionMode: "default",
+            cwd: null,
+            // Extra roots and explicit overrides must not widen a locked turn.
+            sandboxPolicy: { type: "dangerFullAccess" },
+            approvalPolicy: "on-request",
+            workspace: { folders: [], extraRoots: ["/tmp/elsewhere"] },
+          } as never,
+          true,
+        );
+        assert.deepEqual(locked, {
+          approvalPolicy: "never",
+          approvalsReviewer: "user",
+          sandboxPolicy: { type: "readOnly" },
+        });
+        const unlocked = yield* CodexAdapterV2.codexTurnPermissions(
+          { runtimeMode, interactionMode: "default", cwd: null },
+          false,
+        );
+        assert.notDeepEqual(unlocked.approvalPolicy, "never");
+      }
+    }),
+  );
+
+  it.effect.each([
+    [{ T3CODE_CODEX_REVIEW_ONLY: "true" }, true],
+    [{ T3CODE_CODEX_REVIEW_ONLY: "false" }, false],
+    [{}, false],
+  ] as const)(
+    "sends the locked policy on a turn start only when the server sets the switch (%o)",
+    ([env, locked]) =>
+      Effect.gen(function* () {
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-review-only",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        });
+        assert.equal(params.sandboxPolicy?.type, locked ? "readOnly" : "dangerFullAccess");
+        assert.equal(params.approvalPolicy === "never", locked);
+      }).pipe(
+        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })),
+      ),
   );
 
   it.effect("derives concrete Codex turn policies from every T3 runtime mode", () =>

@@ -114,6 +114,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -947,9 +948,25 @@ function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
   }
 }
 
-const codexTurnPermissions = Effect.fnUntraced(function* (
+/**
+ * Dribble fork: `T3CODE_CODEX_REVIEW_ONLY=true` locks every Codex turn to a read-only sandbox with
+ * no approval stops, whatever the thread's mode, so Codex reviews without writing anything.
+ */
+export const codexReviewOnly = Config.Boolean("T3CODE_CODEX_REVIEW_ONLY").pipe(
+  Config.withDefault(false),
+);
+
+const CODEX_REVIEW_ONLY_PERMISSIONS = {
+  approvalPolicy: "never",
+  approvalsReviewer: "user",
+  sandboxPolicy: { type: "readOnly" },
+} as const satisfies ReturnType<typeof codexRuntimeModeTurnDefaults>;
+
+export const codexTurnPermissions = Effect.fnUntraced(function* (
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  reviewOnly?: boolean,
 ) {
+  if (reviewOnly ?? (yield* codexReviewOnly)) return CODEX_REVIEW_ONLY_PERMISSIONS;
   const runtimeModeDefaults = codexRuntimeModeTurnDefaults(runtimePolicy.runtimeMode);
   const approvalPolicy =
     runtimePolicy.approvalPolicy === undefined
