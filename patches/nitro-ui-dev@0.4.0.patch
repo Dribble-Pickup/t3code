@@ -1,5 +1,85 @@
+diff --git a/Sources/NitroUIDev/ErrorNotification.swift b/Sources/NitroUIDev/ErrorNotification.swift
+index bcc69a2d76ef801072343b613f368110a0a89219..0b1796d0dc4f9afb6c56170c9047bc9bf2ccc454 100644
+--- a/Sources/NitroUIDev/ErrorNotification.swift
++++ b/Sources/NitroUIDev/ErrorNotification.swift
+@@ -8,6 +8,7 @@ final class ErrorNotification: NSObject {
+   private var window: UIWindow?
+   private var button: UIButton?
+   private var content: UIStackView?
++  private var bottomConstraint: NSLayoutConstraint?
+   private var onPress: (() -> Void)?
+ 
+   func show(errors: Int, warnings: Int, onPress: @escaping () -> Void) {
+@@ -37,12 +38,15 @@ final class ErrorNotification: NSObject {
+       button.transform = CGAffineTransform(translationX: 0, y: 12)
+       window.isHidden = false
+       window.layoutIfNeeded()
++      updateBottomOffset()
++      window.layoutIfNeeded()
+       UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
+         button.alpha = 1
+         button.transform = .identity
+       }
+     } else {
+       // Size the new labels first, so only the pill resizes.
++      updateBottomOffset()
+       content.layoutIfNeeded()
+       UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
+         window.layoutIfNeeded()
+@@ -55,6 +59,7 @@ final class ErrorNotification: NSObject {
+     window = nil
+     button = nil
+     content = nil
++    bottomConstraint = nil
+     onPress = nil
+   }
+ 
+@@ -93,9 +98,13 @@ final class ErrorNotification: NSObject {
+     content.isUserInteractionEnabled = false
+     content.translatesAutoresizingMaskIntoConstraints = false
+     button.addSubview(content)
++    let bottomConstraint = button.bottomAnchor.constraint(
++      equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor,
++      constant: -12
++    )
+     NSLayoutConstraint.activate([
+       button.centerXAnchor.constraint(equalTo: controller.view.centerXAnchor),
+-      button.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
++      bottomConstraint,
+       button.widthAnchor.constraint(lessThanOrEqualTo: controller.view.widthAnchor, constant: -32),
+       button.heightAnchor.constraint(equalToConstant: 36),
+       content.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+@@ -105,6 +114,28 @@ final class ErrorNotification: NSObject {
+     self.window = window
+     self.button = button
+     self.content = content
++    self.bottomConstraint = bottomConstraint
++  }
++
++  private func updateBottomOffset() {
++    guard let window, let bottomConstraint, let app = DevTools.appWindow else { return }
++    let safeBottom = window.bounds.maxY - window.safeAreaInsets.bottom
++    var clearance: CGFloat = 0
++    var queue: [UIView] = [app]
++    while let view = queue.popLast() {
++      guard !view.isHidden, view.alpha > 0.01 else { continue }
++      if let bar = view as? UITabBar {
++        let frame = bar.convert(bar.bounds, to: window)
++        if frame.height > 0, frame.midY > window.bounds.midY, frame.minY < window.bounds.maxY,
++          frame.maxX > 0, frame.minX < window.bounds.maxX
++        {
++          clearance = max(clearance, safeBottom - frame.minY)
++        }
++      } else {
++        queue.append(contentsOf: view.subviews)
++      }
++    }
++    bottomConstraint.constant = -(12 + clearance)
+   }
+ 
+   @objc private func open() {
 diff --git a/Sources/NitroUIDev/PassthroughWindow.swift b/Sources/NitroUIDev/PassthroughWindow.swift
-index c4f1f9a..9390331 100644
+index c4f1f9a215801a5a5bba3d6dc0591f6b0044b41c..93903311704da9ae8fdcc98edceab02127ff2506 100644
 --- a/Sources/NitroUIDev/PassthroughWindow.swift
 +++ b/Sources/NitroUIDev/PassthroughWindow.swift
 @@ -7,5 +7,10 @@ final class PassthroughWindow: UIWindow {
